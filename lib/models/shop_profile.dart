@@ -7,6 +7,7 @@ class ShopProfile {
   final bool biometricLockEnabled;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final String syncStatus;
 
   const ShopProfile({
     this.id = 'default',
@@ -17,6 +18,7 @@ class ShopProfile {
     this.biometricLockEnabled = false,
     required this.createdAt,
     required this.updatedAt,
+    this.syncStatus = 'pending',
   });
 
   ShopProfile copyWith({
@@ -28,6 +30,7 @@ class ShopProfile {
     bool? biometricLockEnabled,
     DateTime? createdAt,
     DateTime? updatedAt,
+    String? syncStatus,
   }) {
     return ShopProfile(
       id: id ?? this.id,
@@ -38,6 +41,7 @@ class ShopProfile {
       biometricLockEnabled: biometricLockEnabled ?? this.biometricLockEnabled,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      syncStatus: syncStatus ?? this.syncStatus,
     );
   }
 
@@ -51,6 +55,7 @@ class ShopProfile {
       'biometric_lock_enabled': biometricLockEnabled ? 1 : 0,
       'created_at': createdAt.toUtc().toIso8601String(),
       'updated_at': updatedAt.toUtc().toIso8601String(),
+      'sync_status': syncStatus,
     };
   }
 
@@ -66,6 +71,7 @@ class ShopProfile {
       biometricLockEnabled: lockEnabled,
       createdAt: DateTime.parse(map['created_at'] as String).toUtc(),
       updatedAt: DateTime.parse(map['updated_at'] as String).toUtc(),
+      syncStatus: (map['sync_status'] as String?) ?? 'pending',
     );
   }
 }

@@ -54,13 +54,30 @@ class DashboardSummary {
   );
 }
 
+class PendingSyncData {
+  final ShopProfile? shopProfile;
+  final List<Customer> customers;
+  final List<LedgerTransaction> transactions;
+
+  const PendingSyncData({
+    required this.shopProfile,
+    required this.customers,
+    required this.transactions,
+  });
+
+  bool get isEmpty =>
+      shopProfile == null && customers.isEmpty && transactions.isEmpty;
+}
+
 class DatabaseService {
-  static const int _schemaVersion = 1;
+  static const int _schemaVersion = 2;
+  static const String _lastPulledAtKey = 'last_pulled_at';
 
   final DatabaseFactory? factory;
   final String? dbPath;
   final String? backupDirPath;
   final String? photosDirPath;
+  final String? userScopeId;
 
   Database? _database;
 
@@ -69,15 +86,34 @@ class DatabaseService {
     this.dbPath,
     this.backupDirPath,
     this.photosDirPath,
+    this.userScopeId,
   });
+
+  static String sanitizeUserScopeId(String rawId) {
+    return rawId.replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '_');
+  }
+
+  Future<String> _resolveDbPath() async {
+    if (dbPath != null) return dbPath!;
+    final dbFactory = factory ?? databaseFactory;
+    final dbDir = await dbFactory.getDatabasesPath();
+    if (userScopeId != null) {
+      final safeId = sanitizeUserScopeId(userScopeId!);
+      return p.join(dbDir, 'shopkhata_user_$safeId.db');
+    }
+    final legacyPath = p.join(dbDir, 'shopkhata_ledger.db');
+    if (await File(legacyPath).exists()) {
+      return legacyPath;
+    }
+    return p.join(dbDir, 'shopkhata_guest.db');
+  }
 
   Future<Database> get database async {
     if (_database != null && _database!.isOpen) {
       return _database!;
     }
     final dbFactory = factory ?? databaseFactory;
-    final path =
-        dbPath ?? p.join(await getDatabasesPath(), 'shopkhata_ledger.db');
+    final path = await _resolveDbPath();
     if (path != inMemoryDatabasePath) {
       final parentDir = Directory(p.dirname(path));
       if (!parentDir.existsSync()) {
@@ -92,6 +128,7 @@ class DatabaseService {
           await db.execute('PRAGMA foreign_keys = ON');
         },
         onCreate: _onCreate,
+        onUpgrade: _onUpgrade,
       ),
     );
     return _database!;
@@ -107,7 +144,8 @@ class DatabaseService {
         upi_id TEXT NOT NULL DEFAULT '',
         biometric_lock_enabled INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        sync_status TEXT NOT NULL DEFAULT 'pending'
       )
     ''');
 
@@ -118,7 +156,9 @@ class DatabaseService {
         phone TEXT NOT NULL,
         credit_limit INTEGER,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        sync_status TEXT NOT NULL DEFAULT 'pending',
+        deleted_at TEXT
       )
     ''');
 
@@ -134,7 +174,16 @@ class DatabaseService {
         bill_photo_path TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        sync_status TEXT NOT NULL DEFAULT 'pending',
+        deleted_at TEXT,
         FOREIGN KEY (customer_id) REFERENCES customers (id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE sync_metadata (
+        key TEXT PRIMARY KEY,
+        value TEXT
       )
     ''');
 
@@ -142,6 +191,28 @@ class DatabaseService {
       CREATE INDEX idx_transactions_customer_created
       ON transactions (customer_id, created_at ASC, id ASC)
     ''');
+  }
+
+  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      await db.execute(
+        "ALTER TABLE shop_profile ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'pending'",
+      );
+      await db.execute(
+        "ALTER TABLE customers ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'pending'",
+      );
+      await db.execute('ALTER TABLE customers ADD COLUMN deleted_at TEXT');
+      await db.execute(
+        "ALTER TABLE transactions ADD COLUMN sync_status TEXT NOT NULL DEFAULT 'pending'",
+      );
+      await db.execute('ALTER TABLE transactions ADD COLUMN deleted_at TEXT');
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS sync_metadata (
+          key TEXT PRIMARY KEY,
+          value TEXT
+        )
+      ''');
+    }
   }
 
   Future<void> close() async {
@@ -161,9 +232,10 @@ class DatabaseService {
 
   Future<void> saveShopProfile(ShopProfile profile) async {
     final db = await database;
+    final map = profile.copyWith(syncStatus: 'pending').toMap();
     await db.insert(
       'shop_profile',
-      profile.toMap(),
+      map,
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
@@ -178,12 +250,17 @@ class DatabaseService {
           'phone': customer.phone,
           'credit_limit': customer.creditLimit,
           'updated_at': customer.updatedAt.toUtc().toIso8601String(),
+          'sync_status': 'pending',
+          'deleted_at': customer.deletedAt?.toUtc().toIso8601String(),
         },
         where: 'id = ?',
         whereArgs: [customer.id],
       );
       if (updated == 0) {
-        await txn.insert('customers', customer.toMap());
+        await txn.insert(
+          'customers',
+          customer.copyWith(syncStatus: 'pending').toMap(),
+        );
       }
     });
   }
@@ -196,7 +273,34 @@ class DatabaseService {
       where: 'customer_id = ? AND bill_photo_path IS NOT NULL',
       whereArgs: [customerId],
     );
-    await db.delete('customers', where: 'id = ?', whereArgs: [customerId]);
+    if (userScopeId != null) {
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+      await db.transaction((txn) async {
+        await txn.update(
+          'transactions',
+          {
+            'deleted_at': nowIso,
+            'updated_at': nowIso,
+            'sync_status': 'pending',
+            'bill_photo_path': null,
+          },
+          where: 'customer_id = ? AND deleted_at IS NULL',
+          whereArgs: [customerId],
+        );
+        await txn.update(
+          'customers',
+          {
+            'deleted_at': nowIso,
+            'updated_at': nowIso,
+            'sync_status': 'pending',
+          },
+          where: 'id = ?',
+          whereArgs: [customerId],
+        );
+      });
+    } else {
+      await db.delete('customers', where: 'id = ?', whereArgs: [customerId]);
+    }
     for (final row in rows) {
       await _deleteManagedPhotoIfExists(row['bill_photo_path'] as String?);
     }
@@ -206,7 +310,7 @@ class DatabaseService {
     final db = await database;
     await db.insert(
       'transactions',
-      tx.toMap(),
+      tx.copyWith(syncStatus: 'pending').toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
@@ -220,7 +324,22 @@ class DatabaseService {
       whereArgs: [txId],
       limit: 1,
     );
-    await db.delete('transactions', where: 'id = ?', whereArgs: [txId]);
+    if (userScopeId != null) {
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+      await db.update(
+        'transactions',
+        {
+          'deleted_at': nowIso,
+          'updated_at': nowIso,
+          'sync_status': 'pending',
+          'bill_photo_path': null,
+        },
+        where: 'id = ?',
+        whereArgs: [txId],
+      );
+    } else {
+      await db.delete('transactions', where: 'id = ?', whereArgs: [txId]);
+    }
     if (rows.isNotEmpty) {
       await _deleteManagedPhotoIfExists(
         rows.first['bill_photo_path'] as String?,
@@ -229,8 +348,13 @@ class DatabaseService {
   }
 
   Future<String> _getPhotosDirectoryPath() async {
-    return photosDirPath ??
-        p.join(p.dirname(await getDatabasesPath()), 'bill_photos');
+    if (photosDirPath != null) return photosDirPath!;
+    final dbFactory = factory ?? databaseFactory;
+    final baseDir = p.dirname(await dbFactory.getDatabasesPath());
+    if (userScopeId != null) {
+      return p.join(baseDir, 'bill_photos_${sanitizeUserScopeId(userScopeId!)}');
+    }
+    return p.join(baseDir, 'bill_photos');
   }
 
   Future<void> _deleteManagedPhotoIfExists(String? photoPath) async {
@@ -250,7 +374,7 @@ class DatabaseService {
     final db = await database;
     final rows = await db.query(
       'transactions',
-      where: 'customer_id = ?',
+      where: 'customer_id = ? AND deleted_at IS NULL',
       whereArgs: [customerId],
       orderBy: 'created_at ASC, id ASC',
     );
@@ -282,7 +406,7 @@ class DatabaseService {
     final db = await database;
     final rows = await db.query(
       'customers',
-      where: 'id = ?',
+      where: 'id = ? AND deleted_at IS NULL',
       whereArgs: [customerId],
       limit: 1,
     );
@@ -294,11 +418,15 @@ class DatabaseService {
 
   Future<List<Customer>> getCustomersWithBalances({DateTime? asOfDate}) async {
     final db = await database;
-    final customerRows = await db.query('customers');
+    final customerRows = await db.query(
+      'customers',
+      where: 'deleted_at IS NULL',
+    );
     if (customerRows.isEmpty) return const [];
 
     final txRows = await db.query(
       'transactions',
+      where: 'deleted_at IS NULL',
       orderBy: 'created_at ASC, id ASC',
     );
     final groupedTxs = <String, List<LedgerTransaction>>{};
@@ -512,10 +640,12 @@ class DatabaseService {
     final profileRows = await db.query('shop_profile', limit: 1);
     final customerRows = await db.query(
       'customers',
+      where: 'deleted_at IS NULL',
       orderBy: 'created_at ASC',
     );
     final txRows = await db.query(
       'transactions',
+      where: 'deleted_at IS NULL',
       orderBy: 'created_at ASC, id ASC',
     );
 
@@ -531,8 +661,18 @@ class DatabaseService {
   }
 
   Future<Directory> _getBackupDirectory() async {
-    final dirPath =
-        backupDirPath ?? p.join(p.dirname(await getDatabasesPath()), 'backups');
+    final String dirPath;
+    if (backupDirPath != null) {
+      dirPath = backupDirPath!;
+    } else {
+      final dbFactory = factory ?? databaseFactory;
+      final baseDir = p.dirname(await dbFactory.getDatabasesPath());
+      if (userScopeId != null) {
+        dirPath = p.join(baseDir, 'backups_${sanitizeUserScopeId(userScopeId!)}');
+      } else {
+        dirPath = p.join(baseDir, 'backups');
+      }
+    }
     final dir = Directory(dirPath);
     await dir.create(recursive: true);
     return dir;
@@ -573,7 +713,7 @@ class DatabaseService {
       throw const FormatException('Backup root must be a JSON object.');
     }
     final version = decoded['schemaVersion'];
-    if (version is! int || version != _schemaVersion) {
+    if (version is! int || (version != 1 && version != _schemaVersion)) {
       throw FormatException('Unsupported backup schemaVersion: $version');
     }
     final rawCustomers = decoded['customers'];
@@ -593,7 +733,7 @@ class DatabaseService {
       try {
         parsedProfile = ShopProfile.fromMap(
           Map<String, dynamic>.from(rawProfile),
-        );
+        ).copyWith(syncStatus: 'pending');
       } catch (e) {
         throw FormatException('Malformed shopProfile in backup: $e');
       }
@@ -606,7 +746,9 @@ class DatabaseService {
         throw const FormatException('Invalid customer item in backup.');
       }
       try {
-        final customer = Customer.fromMap(Map<String, dynamic>.from(item));
+        final customer = Customer.fromMap(
+          Map<String, dynamic>.from(item),
+        ).copyWith(syncStatus: 'pending');
         parsedCustomers.add(customer);
         customerIds.add(customer.id);
       } catch (e) {
@@ -620,7 +762,9 @@ class DatabaseService {
         throw const FormatException('Invalid transaction item in backup.');
       }
       try {
-        final tx = LedgerTransaction.fromMap(Map<String, dynamic>.from(item));
+        final tx = LedgerTransaction.fromMap(
+          Map<String, dynamic>.from(item),
+        ).copyWith(syncStatus: 'pending');
         if (tx.amount <= 0) {
           throw const FormatException('Transaction amount must be positive.');
         }
@@ -650,6 +794,256 @@ class DatabaseService {
       }
       for (final tx in parsedTransactions) {
         await txn.insert('transactions', tx.toMap());
+      }
+    });
+  }
+
+  Future<PendingSyncData> getPendingSyncData() async {
+    final db = await database;
+    final profileRows = await db.query(
+      'shop_profile',
+      where: "sync_status = 'pending'",
+      limit: 1,
+    );
+    final customerRows = await db.query(
+      'customers',
+      where: "sync_status = 'pending'",
+      orderBy: 'updated_at ASC',
+    );
+    final txRows = await db.query(
+      'transactions',
+      where: "sync_status = 'pending'",
+      orderBy: 'updated_at ASC',
+    );
+    return PendingSyncData(
+      shopProfile: profileRows.isEmpty
+          ? null
+          : ShopProfile.fromMap(profileRows.first),
+      customers: customerRows.map(Customer.fromMap).toList(),
+      transactions: txRows.map(LedgerTransaction.fromMap).toList(),
+    );
+  }
+
+  Future<void> markSynced({
+    String? shopProfileId,
+    List<String> customerIds = const [],
+    List<String> transactionIds = const [],
+  }) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      if (shopProfileId != null) {
+        await txn.update(
+          'shop_profile',
+          {'sync_status': 'synced'},
+          where: 'id = ?',
+          whereArgs: [shopProfileId],
+        );
+      }
+      for (final id in customerIds) {
+        await txn.update(
+          'customers',
+          {'sync_status': 'synced'},
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      }
+      for (final id in transactionIds) {
+        await txn.update(
+          'transactions',
+          {'sync_status': 'synced'},
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      }
+    });
+  }
+
+  Future<void> applyRemoteDelta({
+    ShopProfile? shopProfile,
+    List<Customer> customers = const [],
+    List<LedgerTransaction> transactions = const [],
+  }) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      if (shopProfile != null) {
+        final existing = await txn.query(
+          'shop_profile',
+          columns: ['updated_at', 'sync_status'],
+          where: 'id = ?',
+          whereArgs: [shopProfile.id],
+          limit: 1,
+        );
+        final shouldApply = _shouldApplyRemote(
+          existing,
+          shopProfile.updatedAt,
+        );
+        if (shouldApply) {
+          await txn.insert(
+            'shop_profile',
+            shopProfile.copyWith(syncStatus: 'synced').toMap(),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      }
+
+      for (final customer in customers) {
+        final existing = await txn.query(
+          'customers',
+          columns: ['updated_at', 'sync_status'],
+          where: 'id = ?',
+          whereArgs: [customer.id],
+          limit: 1,
+        );
+        if (_shouldApplyRemote(existing, customer.updatedAt)) {
+          await txn.insert(
+            'customers',
+            customer.copyWith(syncStatus: 'synced').toMap(),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      }
+
+      for (final tx in transactions) {
+        final existing = await txn.query(
+          'transactions',
+          columns: ['updated_at', 'sync_status'],
+          where: 'id = ?',
+          whereArgs: [tx.id],
+          limit: 1,
+        );
+        if (_shouldApplyRemote(existing, tx.updatedAt)) {
+          await txn.insert(
+            'transactions',
+            tx.copyWith(syncStatus: 'synced').toMap(),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      }
+    });
+  }
+
+  bool _shouldApplyRemote(
+    List<Map<String, Object?>> existingRows,
+    DateTime remoteUpdatedAt,
+  ) {
+    if (existingRows.isEmpty) return true;
+    final row = existingRows.first;
+    final localStatus = row['sync_status'] as String?;
+    if (localStatus != 'pending') return true;
+    final localUpdatedRaw = row['updated_at'] as String?;
+    if (localUpdatedRaw == null) return true;
+    final localUpdatedAt = DateTime.parse(localUpdatedRaw).toUtc();
+    return !remoteUpdatedAt.toUtc().isBefore(localUpdatedAt);
+  }
+
+  Future<DateTime?> getLastPulledAt() async {
+    final db = await database;
+    final rows = await db.query(
+      'sync_metadata',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [_lastPulledAtKey],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    final raw = rows.first['value'] as String?;
+    if (raw == null || raw.isEmpty) return null;
+    return DateTime.tryParse(raw)?.toUtc();
+  }
+
+  Future<void> setLastPulledAt(DateTime timestamp) async {
+    final db = await database;
+    await db.insert(
+      'sync_metadata',
+      {
+        'key': _lastPulledAtKey,
+        'value': timestamp.toUtc().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<bool> hasAnyUserData() async {
+    final db = await database;
+    final profiles = await db.query('shop_profile', columns: ['id'], limit: 1);
+    if (profiles.isNotEmpty) return true;
+    final customers = await db.query(
+      'customers',
+      columns: ['id'],
+      where: 'deleted_at IS NULL',
+      limit: 1,
+    );
+    if (customers.isNotEmpty) return true;
+    final txs = await db.query(
+      'transactions',
+      columns: ['id'],
+      where: 'deleted_at IS NULL',
+      limit: 1,
+    );
+    return txs.isNotEmpty;
+  }
+
+  Future<void> importFromGuestDatabase(DatabaseService guestDb) async {
+    final guestProfile = await guestDb.getShopProfile();
+    final guestDatabase = await guestDb.database;
+    final guestCustomerRows = await guestDatabase.query(
+      'customers',
+      where: 'deleted_at IS NULL',
+      orderBy: 'created_at ASC',
+    );
+    final guestTxRows = await guestDatabase.query(
+      'transactions',
+      where: 'deleted_at IS NULL',
+      orderBy: 'created_at ASC, id ASC',
+    );
+
+    final customers = guestCustomerRows
+        .map((r) => Customer.fromMap(r).copyWith(syncStatus: 'pending'))
+        .toList();
+
+    final transactions = <LedgerTransaction>[];
+    for (final row in guestTxRows) {
+      var tx = LedgerTransaction.fromMap(row).copyWith(syncStatus: 'pending');
+      final photoPath = tx.billPhotoPath;
+      if (photoPath != null && photoPath.isNotEmpty) {
+        final photoFile = File(photoPath);
+        if (await photoFile.exists()) {
+          final copiedPath = await persistBillPhoto(photoPath);
+          tx = tx.copyWith(billPhotoPath: copiedPath);
+        }
+      }
+      transactions.add(tx);
+    }
+
+    final db = await database;
+    await db.transaction((txn) async {
+      if (guestProfile != null) {
+        final existingProfiles = await txn.query(
+          'shop_profile',
+          columns: ['id'],
+          limit: 1,
+        );
+        if (existingProfiles.isEmpty) {
+          await txn.insert(
+            'shop_profile',
+            guestProfile.copyWith(syncStatus: 'pending').toMap(),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      }
+      for (final customer in customers) {
+        await txn.insert(
+          'customers',
+          customer.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+      }
+      for (final tx in transactions) {
+        await txn.insert(
+          'transactions',
+          tx.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
       }
     });
   }

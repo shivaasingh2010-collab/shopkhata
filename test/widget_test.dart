@@ -35,8 +35,13 @@ void main() {
     }
   });
 
-  testWidgets('ShopKhataApp routes to OnboardingScreen then DashboardScreen on setup', (tester) async {
+  testWidgets('ShopKhataApp routes from AuthScreen to OnboardingScreen then DashboardScreen on guest setup', (tester) async {
     await tester.pumpWidget(ShopKhataApp(provider: provider));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('auth_guest_button')), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('auth_guest_button')));
+    await tester.tap(find.byKey(const Key('auth_guest_button')));
     await tester.pumpAndSettle();
 
     expect(find.text('Shop Setup'), findsOneWidget);
@@ -60,6 +65,7 @@ void main() {
     expect(find.text('Bansal Mart'), findsOneWidget);
     expect(find.text('Total Receivable'), findsOneWidget);
     expect(find.text('Total Payable'), findsOneWidget);
+    expect(find.byKey(const Key('dashboard_signin_button')), findsOneWidget);
   });
 
   testWidgets('ShopKhataApp shows LockScreen when biometric lock is enabled', (tester) async {

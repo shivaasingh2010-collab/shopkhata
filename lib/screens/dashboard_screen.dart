@@ -4,8 +4,10 @@ import 'package:provider/provider.dart';
 
 import '../models/customer.dart';
 import '../providers/ledger_provider.dart';
+import '../services/supabase_sync_service.dart';
 import '../utils/app_theme.dart';
 import '../utils/formatters.dart';
+import 'auth_screen.dart';
 import 'customer_ledger_screen.dart';
 import 'settings_screen.dart';
 
@@ -46,6 +48,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
+  Future<void> _handleSyncPressed() async {
+    final provider = context.read<LedgerProvider>();
+    final result = await provider.syncNow();
+    if (!mounted) return;
+    if (result.outcome == SyncOutcome.offline) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Offline — changes saved locally.')),
+      );
+    } else if (result.outcome == SyncOutcome.failed) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(result.errorMessage ?? 'Sync failed. Try again.'),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final provider = context.watch<LedgerProvider>();
@@ -73,6 +92,49 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ],
         ),
         actions: [
+          if (provider.isSignedIn)
+            IconButton(
+              key: const Key('dashboard_sync_button'),
+              tooltip: provider.isSyncing
+                  ? 'Syncing...'
+                  : !provider.isOnline
+                  ? 'Offline — tap to retry sync'
+                  : provider.lastSyncError != null
+                  ? 'Sync error — tap to retry'
+                  : 'Synced — tap to sync now',
+              onPressed: provider.isSyncing ? null : _handleSyncPressed,
+              icon: provider.isSyncing
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : Icon(
+                      !provider.isOnline
+                          ? Icons.cloud_off_outlined
+                          : provider.lastSyncError != null
+                          ? Icons.sync_problem_outlined
+                          : Icons.cloud_done_outlined,
+                      color: !provider.isOnline
+                          ? null
+                          : provider.lastSyncError != null
+                          ? palette.warningAmber
+                          : palette.gotGreen,
+                    ),
+            )
+          else
+            TextButton.icon(
+              key: const Key('dashboard_signin_button'),
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const AuthScreen(),
+                  ),
+                );
+              },
+              icon: const Icon(Icons.cloud_upload_outlined, size: 18),
+              label: const Text('Sign In'),
+            ),
           IconButton(
             key: const Key('settings_button'),
             tooltip: 'Settings & Backup',

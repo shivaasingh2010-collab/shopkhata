@@ -9,6 +9,8 @@ class Customer {
   final int? creditLimit;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final String syncStatus;
+  final DateTime? deletedAt;
 
   // Derived ledger properties computed from chronological transactions.
   final int netBalance;
@@ -25,6 +27,8 @@ class Customer {
     this.creditLimit,
     required this.createdAt,
     required this.updatedAt,
+    this.syncStatus = 'pending',
+    this.deletedAt,
     this.netBalance = 0,
     this.totalGave = 0,
     this.totalGot = 0,
@@ -52,6 +56,9 @@ class Customer {
     bool clearCreditLimit = false,
     DateTime? createdAt,
     DateTime? updatedAt,
+    String? syncStatus,
+    DateTime? deletedAt,
+    bool clearDeletedAt = false,
     int? netBalance,
     int? totalGave,
     int? totalGot,
@@ -68,6 +75,8 @@ class Customer {
       creditLimit: clearCreditLimit ? null : (creditLimit ?? this.creditLimit),
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      syncStatus: syncStatus ?? this.syncStatus,
+      deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
       netBalance: netBalance ?? this.netBalance,
       totalGave: totalGave ?? this.totalGave,
       totalGot: totalGot ?? this.totalGot,
@@ -87,11 +96,14 @@ class Customer {
       'credit_limit': creditLimit,
       'created_at': createdAt.toUtc().toIso8601String(),
       'updated_at': updatedAt.toUtc().toIso8601String(),
+      'sync_status': syncStatus,
+      'deleted_at': deletedAt?.toUtc().toIso8601String(),
     };
   }
 
   factory Customer.fromMap(Map<String, dynamic> map) {
     final limitRaw = map['credit_limit'];
+    final deletedRaw = map['deleted_at'] as String?;
     return Customer(
       id: map['id'] as String,
       name: map['name'] as String,
@@ -99,6 +111,8 @@ class Customer {
       creditLimit: limitRaw == null ? null : (limitRaw as num).toInt(),
       createdAt: DateTime.parse(map['created_at'] as String).toUtc(),
       updatedAt: DateTime.parse(map['updated_at'] as String).toUtc(),
+      syncStatus: (map['sync_status'] as String?) ?? 'pending',
+      deletedAt: deletedRaw == null ? null : DateTime.parse(deletedRaw).toUtc(),
     );
   }
 }

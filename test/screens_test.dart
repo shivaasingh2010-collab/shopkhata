@@ -6,12 +6,66 @@ import 'package:provider/provider.dart';
 import 'package:shopkhata/models/ledger_transaction.dart';
 import 'package:shopkhata/models/shop_profile.dart';
 import 'package:shopkhata/providers/ledger_provider.dart';
+import 'package:shopkhata/screens/auth_screen.dart';
 import 'package:shopkhata/screens/customer_ledger_screen.dart';
 import 'package:shopkhata/screens/dashboard_screen.dart';
 import 'package:shopkhata/screens/onboarding_screen.dart';
 import 'package:shopkhata/screens/settings_screen.dart';
+import 'package:shopkhata/services/auth_service.dart';
 import 'package:shopkhata/services/database_service.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+
+class _FakeScreenAuthService extends AuthService {
+  User? _user;
+  bool _configured = false;
+  SupabaseConfig? _savedConfig;
+
+  @override
+  bool get isConfigured => _configured;
+
+  @override
+  SupabaseConfig? get config => _savedConfig;
+
+  @override
+  User? get currentUser => _user;
+
+  @override
+  Future<bool> initializeFromSavedConfig() async => _configured;
+
+  @override
+  Future<void> configureAndInitialize(String url, String anonKey) async {
+    final cfg = SupabaseConfig(url: url, anonKey: anonKey);
+    if (!cfg.isValid) {
+      throw const AuthFailure('Invalid Supabase config');
+    }
+    _savedConfig = cfg;
+    _configured = true;
+  }
+
+  @override
+  Future<User?> signInWithEmail(String email, String password) async {
+    _user = User(
+      id: 'user-screen-1',
+      appMetadata: const {},
+      userMetadata: const {},
+      aud: 'authenticated',
+      email: email,
+      createdAt: DateTime.utc(2026, 12, 29).toIso8601String(),
+    );
+    return _user;
+  }
+
+  @override
+  Future<User?> signUpWithEmail(String email, String password) async {
+    return signInWithEmail(email, password);
+  }
+
+  @override
+  Future<void> signOut() async {
+    _user = null;
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -211,6 +265,11 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Sharma Kirana'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.textContaining('Biometric'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.textContaining('Biometric'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('Paste JSON to Restore'),
@@ -291,5 +350,119 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(provider.findCustomerInMemory(cust.id)!.netBalance, 125000);
+  });
+
+  testWidgets('AuthScreen validates fields, toggles Sign Up, configures Supabase, and enters Guest mode', (tester) async {
+    final auth = _FakeScreenAuthService();
+    final authDb = DatabaseService(
+      factory: databaseFactoryFfiNoIsolate,
+      dbPath: '${tempDir.path}/auth_guest.db',
+      backupDirPath: '${tempDir.path}/auth_backups',
+      photosDirPath: '${tempDir.path}/auth_photos',
+    );
+    final authProvider = LedgerProvider(
+      databaseService: authDb,
+      authService: auth,
+      databaseFactory: (scopeId) => DatabaseService(
+        factory: databaseFactoryFfiNoIsolate,
+        dbPath: '${tempDir.path}/auth_${scopeId ?? 'guest'}.db',
+        backupDirPath: '${tempDir.path}/auth_backups_${scopeId ?? 'guest'}',
+        photosDirPath: '${tempDir.path}/auth_photos_${scopeId ?? 'guest'}',
+        userScopeId: scopeId,
+      ),
+    );
+    await tester.runAsync(() => authProvider.initialize());
+    addTearDown(() async => authProvider.databaseService.close());
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<LedgerProvider>.value(
+        value: authProvider,
+        child: const MaterialApp(home: AuthScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Validation check
+    await tester.tap(find.byKey(const Key('auth_submit_button')));
+    await tester.pump();
+    expect(find.text('Enter your email address'), findsOneWidget);
+    expect(find.text('Enter your password'), findsOneWidget);
+
+    // Toggle to Create Account
+    await tester.tap(find.text('Create Account'));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('auth_submit_button')),
+        matching: find.text('Create Account'),
+      ),
+      findsOneWidget,
+    );
+
+    // Expand Cloud Server Settings (Supabase) and save config
+    await tester.ensureVisible(find.byKey(const Key('auth_supabase_expansion')));
+    await tester.tap(find.byKey(const Key('auth_supabase_expansion')));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const Key('auth_supabase_url_field')),
+      'https://demo.supabase.co',
+    );
+    await tester.enterText(
+      find.byKey(const Key('auth_supabase_key_field')),
+      'anon-key-demo',
+    );
+    await tester.ensureVisible(find.byKey(const Key('auth_supabase_save_button')));
+    await tester.tap(find.byKey(const Key('auth_supabase_save_button')));
+    await tester.pumpAndSettle();
+    expect(authProvider.isSupabaseConfigured, isTrue);
+
+    // Dismiss SnackBar before tapping Continue Offline (Guest Ledger)
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+
+    // Tap Continue Offline (Guest Ledger)
+    await tester.ensureVisible(find.byKey(const Key('auth_guest_button')));
+    await tester.tap(find.byKey(const Key('auth_guest_button')));
+    await tester.pumpAndSettle();
+    expect(authProvider.isGuestMode, isTrue);
+  });
+
+  testWidgets('SettingsScreen displays Account & Cloud Sync card in guest and signed-in states', (tester) async {
+    final auth = _FakeScreenAuthService();
+    final scopedProvider = LedgerProvider(
+      authService: auth,
+      databaseFactory: (scopeId) => DatabaseService(
+        factory: databaseFactoryFfiNoIsolate,
+        dbPath: '${tempDir.path}/settings_${scopeId ?? 'guest'}.db',
+        backupDirPath: '${tempDir.path}/settings_backups_${scopeId ?? 'guest'}',
+        photosDirPath: '${tempDir.path}/settings_photos_${scopeId ?? 'guest'}',
+        userScopeId: scopeId,
+      ),
+    );
+    await tester.runAsync(() => scopedProvider.initialize());
+    addTearDown(() async => scopedProvider.databaseService.close());
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider<LedgerProvider>.value(
+        value: scopedProvider,
+        child: const MaterialApp(home: SettingsScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('settings_account_card')), findsOneWidget);
+    expect(find.text('Offline Guest Mode'), findsOneWidget);
+    expect(find.byKey(const Key('settings_sign_in_button')), findsOneWidget);
+
+    await tester.runAsync(
+      () => scopedProvider.signInWithEmail('owner@shop.in', 'secret123'),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Isolated Cloud DB'), findsOneWidget);
+    expect(find.text('owner@shop.in'), findsOneWidget);
+    expect(find.byKey(const Key('settings_sync_now_button')), findsOneWidget);
+    expect(find.byKey(const Key('settings_sign_out_button')), findsOneWidget);
   });
 }

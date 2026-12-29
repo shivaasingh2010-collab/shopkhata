@@ -282,7 +282,7 @@ void main() {
     final backupJson = await dbService.exportBackupJson();
     final backupFile = await dbService.saveLocalBackupFile();
     expect(await backupFile.exists(), isTrue);
-    expect(jsonDecode(backupJson)['schemaVersion'], 1);
+    expect(jsonDecode(backupJson)['schemaVersion'], 2);
 
     // Mutate DB after export
     await dbService.deleteCustomer('c1');
@@ -380,5 +380,219 @@ void main() {
 
     await dbService.deleteTransaction('t_photo');
     expect(await File(persistedPath).exists(), isFalse);
+  });
+
+  test('upgrades v1 database to v2 preserving existing data and adding sync columns', () async {
+    final v1Path = '${tempDir.path}/legacy_v1.db';
+    final v1Db = await databaseFactoryFfi.openDatabase(
+      v1Path,
+      options: OpenDatabaseOptions(
+        version: 1,
+        onCreate: (db, version) async {
+          await db.execute('''
+            CREATE TABLE shop_profile (
+              id TEXT PRIMARY KEY,
+              shop_name TEXT NOT NULL,
+              owner_name TEXT NOT NULL,
+              mobile TEXT NOT NULL,
+              upi_id TEXT NOT NULL DEFAULT '',
+              biometric_lock_enabled INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE customers (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              phone TEXT NOT NULL,
+              credit_limit INTEGER,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE transactions (
+              id TEXT PRIMARY KEY,
+              customer_id TEXT NOT NULL,
+              type TEXT NOT NULL,
+              amount INTEGER NOT NULL,
+              description TEXT NOT NULL DEFAULT '',
+              payment_mode TEXT NOT NULL DEFAULT 'cash',
+              due_date TEXT,
+              bill_photo_path TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+          ''');
+        },
+      ),
+    );
+    final nowIso = DateTime.utc(2026, 12, 29, 9, 0).toIso8601String();
+    await v1Db.insert('shop_profile', {
+      'id': 'default',
+      'shop_name': 'Legacy Shop',
+      'owner_name': 'Owner',
+      'mobile': '9876543210',
+      'upi_id': '',
+      'biometric_lock_enabled': 0,
+      'created_at': nowIso,
+      'updated_at': nowIso,
+    });
+    await v1Db.insert('customers', {
+      'id': 'c_v1',
+      'name': 'V1 Customer',
+      'phone': '9811111111',
+      'created_at': nowIso,
+      'updated_at': nowIso,
+    });
+    await v1Db.insert('transactions', {
+      'id': 't_v1',
+      'customer_id': 'c_v1',
+      'type': 'gave',
+      'amount': 450,
+      'description': 'Legacy item',
+      'payment_mode': 'cash',
+      'created_at': nowIso,
+      'updated_at': nowIso,
+    });
+    await v1Db.close();
+
+    final upgraded = DatabaseService(
+      factory: databaseFactoryFfi,
+      dbPath: v1Path,
+      backupDirPath: '${tempDir.path}/backups_v1',
+      photosDirPath: '${tempDir.path}/photos_v1',
+    );
+    addTearDown(upgraded.close);
+
+    final customers = await upgraded.getCustomersWithBalances();
+    expect(customers, hasLength(1));
+    expect(customers.first.netBalance, 450);
+
+    final pending = await upgraded.getPendingSyncData();
+    expect(pending.shopProfile?.shopName, 'Legacy Shop');
+    expect(pending.customers, hasLength(1));
+    expect(pending.transactions, hasLength(1));
+
+    expect(await upgraded.getLastPulledAt(), isNull);
+    final pullTime = DateTime.utc(2026, 12, 29, 12, 0);
+    await upgraded.setLastPulledAt(pullTime);
+    expect(await upgraded.getLastPulledAt(), pullTime);
+  });
+
+  test('soft-deletes customers and transactions when userScopeId is set', () async {
+    final userDb = DatabaseService(
+      factory: databaseFactoryFfi,
+      dbPath: '${tempDir.path}/user_a.db',
+      backupDirPath: '${tempDir.path}/backups_user_a',
+      photosDirPath: '${tempDir.path}/photos_user_a',
+      userScopeId: 'user-a-uuid',
+    );
+    addTearDown(userDb.close);
+
+    final now = DateTime.utc(2026, 12, 29, 10, 0);
+    await userDb.upsertCustomer(
+      Customer(
+        id: 'c_del',
+        name: 'To Delete',
+        phone: '9800000000',
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+    final source = File('${tempDir.path}/bill_del.jpg');
+    await source.writeAsBytes([10, 20, 30]);
+    final persisted = await userDb.persistBillPhoto(source.path);
+    await userDb.addTransaction(
+      LedgerTransaction(
+        id: 't_del',
+        customerId: 'c_del',
+        type: TransactionType.gave,
+        amount: 300,
+        billPhotoPath: persisted,
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+
+    await userDb.deleteTransaction('t_del');
+    expect(await File(persisted).exists(), isFalse);
+    expect(await userDb.getTransactionsForCustomer('c_del'), isEmpty);
+
+    await userDb.deleteCustomer('c_del');
+    expect(await userDb.getCustomerById('c_del'), isNull);
+    expect(await userDb.getCustomersWithBalances(), isEmpty);
+
+    final exported = jsonDecode(await userDb.exportBackupJson()) as Map<String, dynamic>;
+    expect(exported['customers'], isEmpty);
+    expect(exported['transactions'], isEmpty);
+
+    final pending = await userDb.getPendingSyncData();
+    expect(pending.customers, hasLength(1));
+    expect(pending.customers.first.deletedAt, isNotNull);
+    expect(pending.transactions, hasLength(1));
+    expect(pending.transactions.first.deletedAt, isNotNull);
+  });
+
+  test('isolates databases per userScopeId and imports guest data cleanly', () async {
+    databaseFactoryFfi.setDatabasesPath('${tempDir.path}/scoped_dbs');
+    final guestDb = DatabaseService(factory: databaseFactoryFfi);
+    final userADb = DatabaseService(
+      factory: databaseFactoryFfi,
+      userScopeId: 'user-a@example.com',
+    );
+    final userBDb = DatabaseService(
+      factory: databaseFactoryFfi,
+      userScopeId: 'user-b@example.com',
+    );
+    addTearDown(() async {
+      await guestDb.close();
+      await userADb.close();
+      await userBDb.close();
+    });
+
+    final now = DateTime.utc(2026, 12, 29, 10, 0);
+    await guestDb.saveShopProfile(
+      ShopProfile(
+        shopName: 'Guest Kirana',
+        ownerName: 'Guest Owner',
+        mobile: '9876543210',
+        upiId: 'guest@upi',
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+    await guestDb.upsertCustomer(
+      Customer(
+        id: 'cg_1',
+        name: 'Guest Customer',
+        phone: '9811111111',
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+    await guestDb.addTransaction(
+      LedgerTransaction(
+        id: 'tg_1',
+        customerId: 'cg_1',
+        type: TransactionType.gave,
+        amount: 250,
+        createdAt: now,
+        updatedAt: now,
+      ),
+    );
+
+    expect(await userADb.hasAnyUserData(), isFalse);
+    expect(await userBDb.hasAnyUserData(), isFalse);
+
+    await userADb.importFromGuestDatabase(guestDb);
+    expect(await userADb.hasAnyUserData(), isTrue);
+    expect((await userADb.getShopProfile())?.shopName, 'Guest Kirana');
+    expect((await userADb.getCustomersWithBalances()).first.netBalance, 250);
+
+    // User B remains completely isolated.
+    expect(await userBDb.hasAnyUserData(), isFalse);
+    expect(await userBDb.getCustomersWithBalances(), isEmpty);
   });
 }

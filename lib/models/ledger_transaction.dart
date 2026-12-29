@@ -53,6 +53,8 @@ class LedgerTransaction {
   final String? billPhotoPath;
   final DateTime createdAt;
   final DateTime updatedAt;
+  final String syncStatus;
+  final DateTime? deletedAt;
 
   const LedgerTransaction({
     required this.id,
@@ -65,6 +67,8 @@ class LedgerTransaction {
     this.billPhotoPath,
     required this.createdAt,
     required this.updatedAt,
+    this.syncStatus = 'pending',
+    this.deletedAt,
   });
 
   LedgerTransaction copyWith({
@@ -80,6 +84,9 @@ class LedgerTransaction {
     bool clearBillPhotoPath = false,
     DateTime? createdAt,
     DateTime? updatedAt,
+    String? syncStatus,
+    DateTime? deletedAt,
+    bool clearDeletedAt = false,
   }) {
     return LedgerTransaction(
       id: id ?? this.id,
@@ -94,6 +101,8 @@ class LedgerTransaction {
           : (billPhotoPath ?? this.billPhotoPath),
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      syncStatus: syncStatus ?? this.syncStatus,
+      deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
     );
   }
 
@@ -109,10 +118,13 @@ class LedgerTransaction {
       'bill_photo_path': billPhotoPath,
       'created_at': createdAt.toUtc().toIso8601String(),
       'updated_at': updatedAt.toUtc().toIso8601String(),
+      'sync_status': syncStatus,
+      'deleted_at': deletedAt?.toUtc().toIso8601String(),
     };
   }
 
   factory LedgerTransaction.fromMap(Map<String, dynamic> map) {
+    final deletedRaw = map['deleted_at'] as String?;
     return LedgerTransaction(
       id: map['id'] as String,
       customerId: map['customer_id'] as String,
@@ -126,6 +138,8 @@ class LedgerTransaction {
       billPhotoPath: map['bill_photo_path'] as String?,
       createdAt: DateTime.parse(map['created_at'] as String).toUtc(),
       updatedAt: DateTime.parse(map['updated_at'] as String).toUtc(),
+      syncStatus: (map['sync_status'] as String?) ?? 'pending',
+      deletedAt: deletedRaw == null ? null : DateTime.parse(deletedRaw).toUtc(),
     );
   }
 }

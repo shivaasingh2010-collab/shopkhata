@@ -3,14 +3,21 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import 'providers/ledger_provider.dart';
+import 'screens/auth_screen.dart';
 import 'screens/dashboard_screen.dart';
 import 'screens/lock_screen.dart';
 import 'screens/onboarding_screen.dart';
+import 'services/auth_service.dart';
 import 'services/database_service.dart';
 import 'utils/app_theme.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  try {
+    await AuthService().initializeFromSavedConfig();
+  } catch (_) {
+    // Offline or unconfigured Supabase should not block app startup.
+  }
   runApp(const ShopKhataApp());
 }
 
@@ -114,6 +121,9 @@ class _ShopKhataAppState extends State<ShopKhataApp>
               return const Scaffold(
                 body: Center(child: CircularProgressIndicator()),
               );
+            }
+            if (provider.shouldShowAuthScreen) {
+              return const AuthScreen();
             }
             if (!provider.hasShopProfile) {
               return const OnboardingScreen();
